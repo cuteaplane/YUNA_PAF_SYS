@@ -13,6 +13,7 @@ const room = ref('1号房')
 const checkinAppId = ref<number | undefined>(undefined)
 const connected = ref(false)
 let es: EventSource | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
 
 async function loadBatches() {
   batches.value = (await api.get<Batch[]>('/batches')).data
@@ -34,11 +35,16 @@ async function selectGroup() {
   if (!groupId.value) return
   await loadEntries()
   openSse()
+  startPolling()
 }
 
 async function loadEntries() {
   if (!groupId.value) return
-  entries.value = (await api.get<QueueEntry[]>(`/queue/groups/${groupId.value}/entries`)).data
+  try {
+    entries.value = (await api.get<QueueEntry[]>(`/queue/groups/${groupId.value}/entries`)).data
+  } catch {
+    // 单次拉取失败忽略，交给下一轮 SSE/轮询
+  }
 }
 
 // SSE 只当"刷新信号"用，数据一律重拉（PLAN.md 第 12 节）
@@ -54,6 +60,22 @@ function closeSse() {
   es?.close()
   es = null
   connected.value = false
+  stopPolling()
+}
+
+// 轮询兜底：SSE 未连接时每 3s 重拉，保证弱网/断连仍能看到最新队列
+function startPolling() {
+  if (pollTimer !== null) return
+  pollTimer = setInterval(() => {
+    if (!connected.value) loadEntries()
+  }, 3000)
+}
+
+function stopPolling() {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
 }
 
 async function checkin() {
@@ -64,6 +86,7 @@ async function checkin() {
       application_id: checkinAppId.value,
     })
     ElMessage.success(`签到成功，号码 ${data.seq}`)
+    await loadEntries()
   } catch (e) {
     ElMessage.error(errText(e, '签到失败'))
   }
@@ -71,13 +94,19 @@ async function checkin() {
 
 async function callNext() {
   if (!groupId.value) return
-  const res = await api.post(`/queue/groups/${groupId.value}/call`, { room: room.value })
-  if (res.status === 204) ElMessage.info('候考队列已空')
+  try {
+    const res = await api.post(`/queue/groups/${groupId.value}/call`, { room: room.value })
+    if (res.status === 204) ElMessage.info('候考队列已空')
+    await loadEntries()
+  } catch (e) {
+    ElMessage.error(errText(e, '叫号失败'))
+  }
 }
 
 async function finish(id: number) {
   try {
     await api.post(`/queue/entries/${id}/finish`)
+    await loadEntries()
   } catch (e) {
     ElMessage.error(errText(e, '操作失败'))
   }
